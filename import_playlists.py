@@ -203,7 +203,7 @@ def import_playlist(
     existing = next(
         (
             p for p in server.playlists()
-            if p.title == title and p.playlistType == "video" and p.ratingKey not in created_keys
+            if p.title == title and getattr(p, 'playlistType', None) == "video" and p.ratingKey not in created_keys
         ),
         None,
     )

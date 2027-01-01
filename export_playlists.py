@@ -11,11 +11,29 @@ import webbrowser
 from pathlib import Path
 from datetime import datetime, timezone
 from typing import Optional
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from plexapi.server import PlexServer
 from plexapi.myplex import MyPlexAccount, MyPlexPinLogin
+from plexapi import playlist as playlist_module
+from plexapi import utils
 
 SCHEMA_VERSION = 1
+
+# Monkey-patch Playlist._buildQueryKey to not include includeGuids parameter
+# (some servers, notably Synology NAS behind reverse proxy, reject it with Internal Server Error)
+_original_buildQueryKey = playlist_module.Playlist._buildQueryKey
+
+def _patched_buildQueryKey(self, key, **kwargs):
+    """Like _buildQueryKey, but without the problematic includeGuids parameter."""
+    if not key:
+        return None
+    # Don't add includeGuids; just use the parameters passed in
+    params = utils.joinArgs(kwargs).lstrip('?')
+    delim = '&' if '?' in key else '?'
+    return f"{key}{delim}{params}" if params else key
+
+playlist_module.Playlist._buildQueryKey = _patched_buildQueryKey
 
 
 def connect_via_token(baseurl: str, token: str) -> PlexServer:
@@ -81,6 +99,19 @@ def _item_to_dict(item) -> dict:
     #   Guid(id='imdb://tt1234567'), Guid(id='tmdb://12345'), Guid(id='tvdb://6789')
     external_guids = [g.id for g in getattr(item, "guids", [])]
 
+    # Extract the full file path from the media object if available
+    file_path = None
+    try:
+        media_list = getattr(item, "media", [])
+        if media_list:
+            parts = getattr(media_list[0], "parts", [])
+            if parts:
+                full_file_path = getattr(parts[0], "file", None)
+                if full_file_path:
+                    file_path = full_file_path
+    except (AttributeError, IndexError, TypeError):
+        pass
+
     entry = {
         "title": item.title,
         "year": getattr(item, "year", None),
@@ -88,6 +119,7 @@ def _item_to_dict(item) -> dict:
         "plex_guid": item.guid,  # Plex's own internal guid (best-effort match only)
         "external_guids": external_guids,
         "duration_ms": getattr(item, "duration", None),
+        "file_path": file_path,
     }
 
     # Episodes need extra context for fuzzy matching on import, since
@@ -102,7 +134,10 @@ def _item_to_dict(item) -> dict:
 
 def export_playlist(playlist, source_server_name: str) -> dict:
     """Build the full export document for one playlist."""
-    items = [_item_to_dict(item) for item in playlist.items()]
+    try:
+        items = [_item_to_dict(item) for item in playlist.items()]
+    except Exception as exc:
+        raise RuntimeError(f"Failed to fetch items for playlist '{playlist.title}': {exc}")
 
     return {
         "schema_version": SCHEMA_VERSION,
@@ -110,6 +145,53 @@ def export_playlist(playlist, source_server_name: str) -> dict:
         "exported_from_server": source_server_name,
         "playlist_title": playlist.title,
         "playlist_summary": playlist.summary or "",
+        "item_count": len(items),
+        "items": items,
+    }
+
+
+def export_playlist_with_all_fields(playlist, source_server_name: str) -> dict:
+    """
+    Build the full export document for one playlist, including all available fields.
+    This is a superset of export_playlist() that preserves additional metadata.
+    """
+    try:
+        items = [_item_to_dict(item) for item in playlist.items()]
+    except Exception as exc:
+        raise RuntimeError(f"Failed to fetch items for playlist '{playlist.title}': {exc}")
+
+    def _timestamp_to_unix(value):
+        """Convert a datetime object to Unix timestamp, or return the value unchanged."""
+        if isinstance(value, datetime):
+            return int(value.timestamp())
+        return value
+
+    # Collect all available playlist fields safely
+    playlist_fields = {
+        "title": playlist.title,
+        "summary": playlist.summary or "",
+        "key": getattr(playlist, "key", None),
+        "ratingKey": getattr(playlist, "ratingKey", None),
+        "playlistType": getattr(playlist, "playlistType", None),
+        "composite": getattr(playlist, "composite", None),
+        "duration": getattr(playlist, "duration", None),
+        "leafCount": getattr(playlist, "leafCount", None),
+        "addedAt": _timestamp_to_unix(getattr(playlist, "addedAt", None)),
+        "updatedAt": _timestamp_to_unix(getattr(playlist, "updatedAt", None)),
+        "lastViewedAt": _timestamp_to_unix(getattr(playlist, "lastViewedAt", None)),
+        "userRating": getattr(playlist, "userRating", None),
+        "thumb": getattr(playlist, "thumb", None),
+        "smart": getattr(playlist, "smart", False),
+        "icon": getattr(playlist, "icon", None),
+        "sortAsc": getattr(playlist, "sortAsc", None),
+        "sortField": getattr(playlist, "sortField", None),
+    }
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "exported_at": datetime.now(timezone.utc).isoformat(),
+        "exported_from_server": source_server_name,
+        "playlist": playlist_fields,
         "item_count": len(items),
         "items": items,
     }
@@ -137,37 +219,89 @@ def _unique_filename(title: str, used: set) -> str:
 
 def get_video_playlists(server: PlexServer):
     """Fetch every VIDEO playlist on the server, explicitly skipping audio/music."""
-    return [p for p in server.playlists() if p.playlistType == "video"]
+    playlists = []
+    for p in server.playlists():
+        # Use getattr with a default to handle servers that don't return playlistType
+        playlist_type = getattr(p, 'playlistType', None)
+        if playlist_type == "video":
+            playlists.append(p)
+    return playlists
+
+
+def _export_playlist_doc(playlist, source_server_name: str, all_fields: bool = False):
+    """Export one playlist document. Used for parallel processing."""
+    export_func = export_playlist_with_all_fields if all_fields else export_playlist
+    return playlist, export_func(playlist, source_server_name)
 
 
 def export_separate_files(
-    playlists, server: PlexServer, output_dir: Path
+    playlists, server: PlexServer, output_dir: Path, all_fields: bool = False
 ) -> list[Path]:
     """One JSON file per playlist. Best for selective import/sharing."""
     output_dir.mkdir(parents=True, exist_ok=True)
     written = []
     used_names = set()
+    failed = []
+    
+    # Use ThreadPoolExecutor to fetch all playlists in parallel (limits API serialization overhead)
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        futures = {
+            executor.submit(_export_playlist_doc, pl, server.friendlyName, all_fields): pl
+            for pl in playlists
+        }
+        
+        for future in as_completed(futures):
+            try:
+                playlist, doc = future.result()
+                out_path = output_dir / _unique_filename(playlist.title, used_names)
 
-    for playlist in playlists:
-        doc = export_playlist(playlist, server.friendlyName)
-        out_path = output_dir / _unique_filename(playlist.title, used_names)
+                with open(out_path, "w", encoding="utf-8") as f:
+                    json.dump(doc, f, indent=2, ensure_ascii=False)
 
-        with open(out_path, "w", encoding="utf-8") as f:
-            json.dump(doc, f, indent=2, ensure_ascii=False)
+                print(f"Exported '{playlist.title}' ({doc['item_count']} items) -> {out_path}")
+                written.append(out_path)
+            except Exception as exc:
+                pl = futures[future]
+                print(f"Skipped '{pl.title}': {exc}")
+                failed.append((pl.title, str(exc)))
 
-        print(f"Exported '{playlist.title}' ({doc['item_count']} items) -> {out_path}")
-        written.append(out_path)
+    if failed:
+        failed_names = ", ".join(f"'{name}'" for name, _ in failed)
+        if len(written) == 0:
+            raise RuntimeError(f"All playlists failed to export. First error: {failed[0][1]}")
+        print(f"\nWarning: {len(failed)} playlist(s) skipped: {failed_names}")
 
     return written
 
 
 def export_combined_file(
-    playlists, server: PlexServer, output_dir: Path, filename: str = "playlists_export.json"
+    playlists, server: PlexServer, output_dir: Path, filename: str = "playlists_export.json", all_fields: bool = False
 ) -> Path:
     """Single JSON file containing all playlists. Best for a full backup."""
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    docs = [export_playlist(p, server.friendlyName) for p in playlists]
+    docs = []
+    failed = []
+    
+    # Use ThreadPoolExecutor to fetch all playlists in parallel (limits API serialization overhead)
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        futures = {
+            executor.submit(_export_playlist_doc, pl, server.friendlyName, all_fields): pl
+            for pl in playlists
+        }
+        
+        for future in as_completed(futures):
+            try:
+                playlist, doc = future.result()
+                docs.append(doc)
+            except Exception as exc:
+                pl = futures[future]
+                print(f"Skipped '{pl.title}': {exc}")
+                failed.append((pl.title, str(exc)))
+
+    if not docs:
+        raise RuntimeError(f"All playlists failed to export. First error: {failed[0][1]}")
+
     combined = {
         "schema_version": SCHEMA_VERSION,
         "exported_at": datetime.now(timezone.utc).isoformat(),
@@ -182,6 +316,11 @@ def export_combined_file(
 
     total_items = sum(d["item_count"] for d in docs)
     print(f"Exported {len(docs)} playlists ({total_items} items total) -> {out_path}")
+    
+    if failed:
+        failed_names = ", ".join(f"'{name}'" for name, _ in failed)
+        print(f"\nWarning: {len(failed)} playlist(s) skipped: {failed_names}")
+    
     return out_path
 
 

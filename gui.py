@@ -753,7 +753,7 @@ class PlayviorApp(ctk.CTk):
             mode_section, text="EXPORT MODE", font=ctk.CTkFont(size=11, weight="bold"), text_color=MUTED
         ).grid(row=0, column=0, sticky="w", padx=14, pady=(10, 4))
         mode_row = ctk.CTkFrame(mode_section, fg_color="transparent")
-        mode_row.grid(row=1, column=0, sticky="w", padx=14, pady=(0, 14))
+        mode_row.grid(row=1, column=0, sticky="w", padx=14, pady=(0, 4))
         # Same reasoning as the Export/Import tab switcher above: two plain
         # buttons instead of a CTkSegmentedButton, so corner rendering never
         # depends on blending backgrounds between adjacent segments.
@@ -765,6 +765,18 @@ class PlayviorApp(ctk.CTk):
             mode_row, text="Single combined file", command=lambda: self._select_export_mode("combined")
         )
         self.mode_combined_btn.pack(side="left")
+        
+        # Add checkbox for exporting all playlist fields
+        options_row = ctk.CTkFrame(mode_section, fg_color="transparent")
+        options_row.grid(row=2, column=0, sticky="w", padx=14, pady=(0, 14))
+        self.export_all_fields_var = ctk.BooleanVar(value=False)
+        self.export_all_fields_cb = ctk.CTkCheckBox(
+            options_row, 
+            text="Export all playlist fields (metadata, timestamps, etc.)",
+            variable=self.export_all_fields_var,
+        )
+        self.export_all_fields_cb.pack(anchor="w")
+        
         self.export_mode = None
         self._select_export_mode("separate")
 
@@ -1144,9 +1156,14 @@ class PlayviorApp(ctk.CTk):
 
     def _playlists_worker(self, server, attempt):
         try:
-            # Counting a playlist's items is a server request too, so it is
-            # done here rather than while the list is being built.
-            loaded = [(pl, len(pl.items())) for pl in get_video_playlists(server)]
+            # Get playlists without fetching item counts (use leafCount from API metadata)
+            playlists = get_video_playlists(server)
+            # Use leafCount attribute from Plex API (no additional API call needed)
+            loaded = []
+            for pl in playlists:
+                # leafCount is provided by Plex API and doesn't require fetching all items
+                item_count = getattr(pl, 'leafCount', 0) or 0
+                loaded.append((pl, item_count))
             self.after(0, self._show_playlists, loaded, attempt)
         except Exception as exc:
             self.after(0, self._playlists_failed, str(exc), attempt)
@@ -1191,6 +1208,7 @@ class PlayviorApp(ctk.CTk):
 
         mode = self.export_mode
         output_dir = Path(self.output_folder_var.get())
+        all_fields = self.export_all_fields_var.get()
 
         self._exporting = True
         self._update_export_button_state()
@@ -1198,17 +1216,17 @@ class PlayviorApp(ctk.CTk):
         # The worker gets the server as it is now; self.server can change while
         # it runs if the user picks another one.
         threading.Thread(
-            target=self._export_worker, args=(self.server, selected, mode, output_dir), daemon=True
+            target=self._export_worker, args=(self.server, selected, mode, output_dir, all_fields), daemon=True
         ).start()
 
-    def _export_worker(self, server, playlists, mode, output_dir):
+    def _export_worker(self, server, playlists, mode, output_dir, all_fields=False):
         try:
             if mode == "separate":
-                written = export_separate_files(playlists, server, output_dir)
+                written = export_separate_files(playlists, server, output_dir, all_fields=all_fields)
                 for path in written:
                     self.after(0, self.log, self.export_log, f"Wrote {path.name}")
             else:
-                path = export_combined_file(playlists, server, output_dir)
+                path = export_combined_file(playlists, server, output_dir, all_fields=all_fields)
                 self.after(0, self.log, self.export_log, f"Wrote {path.name}")
             self.after(0, self.log, self.export_log, "Done.")
         except Exception as exc:
